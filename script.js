@@ -2510,7 +2510,10 @@ function sembunyikanGerbangLayarPenuh_() {
 /* ------------------- PENYAMARAN KONTEN & PERISAI ------------------- */
 /** Soal disamarkan saat halaman ditinggalkan agar tidak terekam/terfoto. */
 function samarkanKontenUjian_(samarkan) {
-  var nyalakan = !!samarkan && UJIAN.aktif && !UJIAN.selesaiDiproses;
+  /* Revisi 2026-11-27 (keputusan pemilik): selubung "Soal disamarkan" tidak
+     lagi ditampilkan kepada peserta. Pencatatan pelanggaran TIDAK berubah —
+     reportViolation() tetap mengirim catatPelanggaran ke server. */
+  var nyalakan = false;
   document.body.classList.toggle('konten-disamarkan', nyalakan);
   var veil = document.getElementById('privacyVeil');
   if (veil) veil.setAttribute('aria-hidden', nyalakan ? 'false' : 'true');
@@ -2553,14 +2556,17 @@ function batalkanPeringatanCadangan_(jenis) {
 }
 
 function aktifkanPerisaiLayar_(pesan, durasiMs) {
+  /* Revisi 2026-11-27 (keputusan pemilik): perisai "Tangkapan Layar Diblokir"
+     tidak lagi ditampilkan, dan konten tidak disamarkan. Pembersihan papan
+     klip tetap dijalankan agar hasil tangkapan layar tidak berisi soal. */
   var shield = document.getElementById('screenshotShield');
-  if (shield) {
+  if (false && shield) {
     var teks = shield.querySelector('[data-shield-text]');
     if (teks && pesan) teks.textContent = pesan;
     shield.classList.add('show');
     shield.setAttribute('aria-hidden', 'false');
   }
-  document.body.classList.add('konten-disamarkan');
+  /* Konten TIDAK disamarkan lagi (keputusan pemilik 27 Nov 2026). */
   window.clearTimeout(GUARD.shieldTimer);
   GUARD.shieldTimer = window.setTimeout(function() {
     sembunyikanPerisaiLayar_();
@@ -2587,9 +2593,8 @@ function bersihkanPapanKlip_() {
 
 /** Pemberitahuan singkat tanpa menambah hitungan pelanggaran. */
 function peringatanRingan_(pesan) {
-  if (GUARD.toastRinganTimer) return;
-  GUARD.toastRinganTimer = window.setTimeout(function() { GUARD.toastRinganTimer = null; }, 2500);
-  tampilkanToastPeserta_(pesan, true);
+  /* Revisi 2026-11-27: toast pengingat pelanggaran dimatikan untuk peserta. */
+  return;
 }
 
 /* ------------- KELUAR APLIKASI / BROWSER (DICATAT ULANG) ------------- */
@@ -3201,8 +3206,9 @@ function retryPendingViolationEvents_() {
 }
 
 function enqueueViolationWarning_(message) {
-  UJIAN.warningQueue.push(String(message || 'Pelanggaran keamanan terdeteksi.'));
-  showNextViolationWarning_();
+  /* Revisi 2026-11-27: peserta tidak lagi menerima notifikasi pelanggaran.
+     Pesan dari server dibuang; catatan tetap masuk ke log guru mapel. */
+  return;
 }
 
 function showNextViolationWarning_() {

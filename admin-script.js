@@ -5045,19 +5045,77 @@ function terapkanFilterMonitor_() {
   renderMonitor(rows);
 }
 
+/* ============================================================
+ * REVISI 2026-12-01: MEMBEDAKAN PESERTA YANG BENAR-BENAR MENGERJAKAN
+ * DARI SESI YANG DITINGGALKAN ("terbengkalai"). Batasnya 5 menit tanpa
+ * heartbeat. Sebelumnya keduanya tampil sama, sehingga sesi yang sudah
+ * ditinggalkan berhari-hari tetap muncul dan harus didiskualifikasi satu
+ * per satu (lalu menumpuk di daftar Pemulihan Peserta Terdiskualifikasi).
+ * ============================================================ */
+var MONITOR_TERBENGKALAI_MS = 5 * 60 * 1000;
+
+function monitorTerbengkalai_(row) {
+  if (!row) return false;
+  if (row.online) return false;
+  var acuan = row.last_seen;
+  if (!acuan) return true;
+  var waktu = new Date(acuan).getTime();
+  if (!isFinite(waktu)) return true;
+  return (Date.now() - waktu) > MONITOR_TERBENGKALAI_MS;
+}
+
 function renderMonitor(rows) {
   if (!rows.length) { setTableMessage('monitorTable', 'Tidak Ada Peserta Aktif Saat Ini.', 'fa-user-clock'); return; }
   var html = '<table class="admin-table"><thead><tr><th>Peserta</th><th>Kelas</th><th>Mapel</th><th>Status</th><th>Sisa Waktu</th><th>Pelanggaran / Tab</th><th>Terakhir Aktif</th><th>Aksi</th></tr></thead><tbody>';
   rows.forEach(function(row) {
-    html += '<tr><td><strong>' + escapeAdmin(row.nama) + '</strong><br><span style="color:#71879c;font-size:11px">' + escapeAdmin(row.username) + '</span></td>' +
+    var terbengkalai = monitorTerbengkalai_(row);
+    var aksi = terbengkalai
+      ? '<button class="mini-button" type="button" data-tutup-session="' + escapeAdmin(row.session_id) + '"><i class="fa-solid fa-box-archive"></i> Tutup Sesi</button>'
+      : '<button class="mini-button disqualify" type="button" data-dq-session="' + escapeAdmin(row.session_id) + '"><i class="fa-solid fa-ban"></i> Diskualifikasi</button>';
+    html += '<tr' + (terbengkalai ? ' style="background:#fffaf0"' : '') + '><td><strong>' + escapeAdmin(row.nama) + '</strong><br><span style="color:#71879c;font-size:11px">' + escapeAdmin(row.username) + '</span></td>' +
       '<td>' + badge(row.kelas, 'blue') + '</td><td>' + escapeAdmin(row.mapel) + '</td>' +
-      '<td>' + statusBadge(row.status) + '<br>' + badge(row.online ? 'Terhubung' : 'Tidak respons', row.online ? 'green' : 'red') + '</td><td><strong>' + formatSeconds(row.remaining_seconds) + '</strong></td>' +
+      '<td>' + statusBadge(row.status) + '<br>' + (terbengkalai
+        ? badge('Terbengkalai', 'amber')
+        : badge(row.online ? 'Terhubung' : 'Tidak respons', row.online ? 'green' : 'red')) + '</td>' +
+      '<td><strong>' + formatSeconds(row.remaining_seconds) + '</strong></td>' +
       '<td>' + badge('Total ' + row.jumlah_pelanggaran, row.jumlah_pelanggaran >= 2 ? 'red' : (row.jumlah_pelanggaran ? 'amber' : 'green')) + '<br>' + badge('Tab ' + (row.jumlah_pindah_tab || 0) + '/3', (row.jumlah_pindah_tab || 0) >= 2 ? 'red' : 'blue') + '</td>' +
-      '<td>' + escapeAdmin(formatDate(row.last_seen)) + '</td><td><button class="mini-button disqualify" type="button" data-dq-session="' + escapeAdmin(row.session_id) + '"><i class="fa-solid fa-ban"></i> Diskualifikasi</button></td></tr>';
+      '<td>' + escapeAdmin(formatDate(row.last_seen)) + '<br><span style="color:#71879c;font-size:11px">' +
+        (terbengkalai ? 'tidak ada heartbeat > 5 menit' : 'aktif') + '</span></td>' +
+      '<td>' + aksi + '</td></tr>';
   });
   html += '</tbody></table>';
   document.getElementById('monitorTable').innerHTML = html;
   document.querySelectorAll('[data-dq-session]').forEach(function(button) { button.addEventListener('click', function() { disqualifySession(this.dataset.dqSession); }); });
+  document.querySelectorAll('[data-tutup-session]').forEach(function(button) { button.addEventListener('click', function() { tutupSesiMonitor(this.dataset.tutupSession); }); });
+}
+
+/**
+ * Menutup sesi yang ditinggalkan TANPA mendiskualifikasi.
+ * Berbeda dengan Diskualifikasi: peserta tidak diblokir, tidak muncul di daftar
+ * Pemulihan, dan bisa mengerjakan ujian itu lagi dari awal. Jawaban lama
+ * (yang isinya tidak bermakna karena peserta tidak pernah mengumpulkan) dihapus
+ * agar percobaan berikutnya bersih.
+ */
+async function tutupSesiMonitor(sessionId) {
+  var jawab = await tanya_('Sesi ini akan ditutup karena peserta tidak lagi mengerjakan. ' +
+    'Peserta TIDAK diblokir dan bisa mengerjakan ujian ini lagi dari awal. ' +
+    'Jawaban lama pada sesi ini akan dihapus.',
+    { judul: 'Tutup Sesi Terbengkalai', nada: 'warning',
+      label: 'Catatan (boleh dikosongkan)', placeholder: 'Contoh: peserta meninggalkan lab',
+      teksOk: 'Tutup Sesi' });
+  if (jawab === null) return;
+  try {
+    var result = await apiWajib_('tutupSesiTerbengkalai', {
+      sessionId: sessionId,
+      alasan: (jawab || '').trim() || 'Peserta tidak melanjutkan ujian (tanpa heartbeat lebih dari 5 menit).'
+    });
+    await segarkanSenyap_([loadMonitor, loadDashboard, loadResults]);
+    await hasilSukses_('Sesi Ditutup', result.message || 'Sesi berhasil ditutup.', [
+      { label: 'Peserta', nilai: 'tidak diblokir, boleh mengerjakan ulang' }
+    ]);
+  } catch (error) {
+    await hasilGagal_('Gagal Menutup Sesi', error.message || 'Sesi gagal ditutup.');
+  }
 }
 
 async function disqualifySession(sessionId) {

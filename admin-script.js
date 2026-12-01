@@ -1111,6 +1111,7 @@ function openAdminPanel_() {
   terapkanHakAkses_();
   clearAdminLoginFields_();
   document.getElementById('adminLoginPage').style.display = 'none';
+  document.body.classList.remove('login-panel-aktif');
   document.getElementById('adminShell').classList.add('show');
   setAdminLoginMessage('', '');
   // Muat ulang tab yang sedang terbuka setelah pergantian akun. Tanpa ini,
@@ -1289,10 +1290,69 @@ async function adminLogout() {
   ADMIN.notifications = [];
   clearStoredAdminSession_();
   tampilkanMemuatPanel_(false);
-  document.getElementById('adminShell').classList.remove('show');
-  document.getElementById('adminLoginPage').style.display = 'flex';
+  // Semua pembersihan tampilan ada di satu tempat, termasuk mengembalikan
+  // guliran ke atas supaya layar login tidak tampil bergeser / menyisakan
+  // area putih di HP Android.
+  tampilkanHalamanLogin_();
+  // ganti ke alamat dasar tanpa tanda tangan sesi, agar tombol Back tidak
+  // membuka lagi panel yang sudah ditutup
+  try {
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  } catch (error) {}
   clearAdminLoginFields_();
   setAdminLoginMessage('', '');
+}
+
+/**
+ * Kembalikan halaman ke tampilan login dalam keadaan bersih.
+ * Dipakai sesudah logout dan bila sesi tersimpan ternyata sudah tidak sah.
+ *
+ * Kenapa perlu: di HP Android, `login-background` tingginya mengikuti isi
+ * (min-height 100dvh) dan halaman sempat memanjang mengikuti panel yang tadi
+ * terbuka. Kalau gulirannya tidak dikembalikan ke atas, layar login tampil
+ * bergeser ke bawah dan menyisakan area putih di bawahnya.
+ * Dialog yang masih terbuka / modal yang tertinggal juga bisa memotong layar.
+ */
+function tampilkanHalamanLogin_(opsi) {
+  var o = opsi || {};
+  var shell = document.getElementById('adminShell');
+  var halaman = document.getElementById('adminLoginPage');
+  // dialog terpusat yang masih terbuka akan menutupi layar login
+  if (typeof tutupDialog_ === 'function') tutupDialog_(false);
+  document.querySelectorAll('.admin-modal, .app-dialog').forEach(function(el) {
+    el.classList.remove('show');
+    el.style.display = '';
+  });
+  var backdrop = document.getElementById('sidebarBackdrop');
+  if (backdrop) backdrop.classList.remove('show');
+  var sidebar = document.querySelector('.admin-sidebar');
+  if (sidebar) sidebar.classList.remove('open');
+  if (shell) shell.classList.remove('show');
+  if (halaman) {
+    halaman.style.display = 'flex';
+    // buang sisa gaya yang mungkin tertinggal (mis. dari dialog/modal)
+    halaman.style.removeProperty('height');
+    halaman.style.removeProperty('min-height');
+  }
+  if (document.body) {
+    // penanda: layar login yang tampil -> latar halaman ikut gradasi login,
+    // jadi area overscroll di HP tidak tampil putih
+    document.body.classList.add('login-panel-aktif');
+    document.body.classList.remove('sidebar-open', 'modal-open', 'dialog-open');
+    document.body.style.removeProperty('overflow');
+    document.body.style.removeProperty('height');
+  }
+  if (o.keAtas !== false) {
+    // 'instant' supaya tidak terlihat beranimasi turun ke atas di HP
+    try { window.scrollTo({ top: 0, left: 0, behavior: 'instant' }); }
+    catch (error) { window.scrollTo(0, 0); }
+    if (halaman && typeof halaman.scrollTo === 'function') {
+      halaman.scrollTop = 0;
+    }
+    if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+  }
 }
 
 function startAdminAutoRefresh() {

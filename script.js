@@ -176,6 +176,40 @@ function apiPeserta(action, payload, batasMs) {
   });
 }
 
+/**
+ * Layar penolakan saat ujian masih dikerjakan di perangkat lain (LANGKAH 68).
+ * Sengaja TIDAK menyentuh sesi di perangkat pertama: token di sana tetap sah
+ * dan waktu ujiannya tetap berjalan. Peserta hanya diberi penjelasan.
+ */
+function tampilPerangkatLain_(result) {
+  UJIAN.aktif = false;
+  UJIAN.jeda = false;
+  GUARD.navigasiResmi = true;
+  exitFullscreenSafe();
+  var sisa = Number(result && result.remainingSeconds);
+  var tambahan = (isFinite(sisa) && sisa > 0)
+    ? ' Sisa waktu di perangkat tersebut: ' + formatDurasi_(sisa) + '.'
+    : '';
+  setLoginMessage(
+    (result && result.message ? result.message : 'Ujian ini sedang dikerjakan di perangkat lain.') + tambahan,
+    'error');
+  try {
+    var tombol = document.getElementById('loginButton');
+    if (tombol) { tombol.disabled = false; tombol.textContent = 'Coba Lagi'; }
+  } catch (error) {}
+}
+
+/** "1 jam 5 menit" / "12 menit" / "40 detik" — untuk pesan ke peserta. */
+function formatDurasi_(detik) {
+  var d = Math.max(0, Math.floor(Number(detik) || 0));
+  var j = Math.floor(d / 3600);
+  var m = Math.floor((d % 3600) / 60);
+  var s = d % 60;
+  if (j > 0) return j + ' jam ' + m + ' menit';
+  if (m > 0) return m + ' menit';
+  return s + ' detik';
+}
+
 function credentialSesi() {
   return {
     sessionId: UJIAN.peserta && UJIAN.peserta.sessionId,
@@ -464,6 +498,10 @@ async function loginPeserta() {
     if (!result.success) {
       if (result.code === 'DISKUALIFIKASI') {
         tampilDiskualifikasi();
+      } else if (result.code === 'PERANGKAT_LAIN') {
+        // Satu peserta satu perangkat: sesi di perangkat pertama tetap sah dan
+        // waktunya tetap berjalan di sana. Di sini peserta hanya diberi tahu.
+        tampilPerangkatLain_(result);
       } else {
         setLoginMessage(result.message || 'Login gagal.', 'error');
         // Revisi 6: bila kredensial salah, kolom dikosongkan kembali (default)
@@ -1912,6 +1950,60 @@ function flushJawaban_() {
   return UJIAN.flushPromise;
 }
 
+/**
+ * Mengirim jawaban yang belum tersimpan TEPAT SEKARANG, termasuk saat halaman
+ * sedang ditutup. flushJawaban_() biasa memakai rpc yang tidak dijamin selesai
+ * ketika aplikasi ditutup, sehingga jawaban yang dipilih <1,2 detik sebelum
+ * aplikasi ditutup bisa hilang. Di sini dipakai fetch keepalive agar
+ * permintaan tetap dikirim browser meski halaman dibuang.
+ */
+function kirimJawabanSegera_(alasan) {
+  if (!UJIAN.aktif || !UJIAN.peserta || UJIAN.selesaiDiproses) return false;
+  var ids = Object.keys(UJIAN.dirtyAnswers || {});
+  if (!ids.length) return false;
+  var batch = ids.map(function(id) {
+    return {
+      id_soal: id,
+      jawaban: UJIAN.dirtyAnswers[id].jawaban,
+      versiJawaban: UJIAN.dirtyAnswers[id].versi
+    };
+  });
+  var data = {
+    action: 'simpanJawabanBatch',
+    sessionId: UJIAN.peserta.sessionId,
+    sessionToken: UJIAN.peserta.sessionToken,
+    answers: batch
+  };
+
+  // Jalur utama tetap API normal (bila masih ada waktu).
+  if (alasan !== 'tutup') {
+    try { flushJawaban_(); } catch (error) {}
+    return true;
+  }
+
+  // Jalur penutupan halaman: fetch keepalive, tidak menunggu hasil.
+  try {
+    var cfg = window.SIADO_CONFIG || {};
+    if (cfg.SUPABASE_URL && cfg.SUPABASE_ANON_KEY) {
+      fetch(String(cfg.SUPABASE_URL).replace(/\/$/, '') + '/rest/v1/rpc/api', {
+        method: 'POST',
+        keepalive: true,
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: cfg.SUPABASE_ANON_KEY,
+          Authorization: 'Bearer ' + cfg.SUPABASE_ANON_KEY
+        },
+        body: JSON.stringify({ action: data.action, data: data })
+      }).catch(function() {});
+      return true;
+    }
+  } catch (error) {}
+
+  // Lingkungan Apps Script: tidak ada keepalive, tetap coba kirim biasa.
+  try { flushJawaban_(); } catch (error) {}
+  return true;
+}
+
 function setLocalAnswer_(questionId, value) {
   var before = JSON.stringify(UJIAN.jawaban[questionId] === undefined ? null : UJIAN.jawaban[questionId]);
   var after = JSON.stringify(value === undefined ? null : value);
@@ -2680,6 +2772,9 @@ function bindSecurityEvents() {
   document.addEventListener('visibilitychange', function() {
     if (!UJIAN.aktif) return;
     if (document.hidden) {
+      // Jawaban yang baru dipilih dikirim lebih dulu: aplikasi bisa dibuang
+      // sistem kapan saja setelah layar tidak terlihat (mobile).
+      kirimJawabanSegera_('sembunyi');
       // Soal langsung disamarkan agar tidak terbaca pada pratinjau pengalih
       // aplikasi (task switcher), rekaman layar, atau jendela berdampingan.
       samarkanKontenUjian_(true);
@@ -2726,6 +2821,8 @@ function bindSecurityEvents() {
   // tercatat ketika peserta membuka ujian kembali.
   window.addEventListener('pagehide', function() {
     if (!UJIAN.aktif || GUARD.navigasiResmi) return;
+    // Kesempatan terakhir menyelamatkan jawaban sebelum halaman dibuang.
+    kirimJawabanSegera_('tutup');
     samarkanKontenUjian_(true);
     tandaiKeluarPaksa_('Halaman ujian ditutup atau ditinggalkan (pagehide).');
   });
@@ -2734,6 +2831,7 @@ function bindSecurityEvents() {
   // tombol muat ulang. Dialog ini satu-satunya cara sah menahan penutupan.
   window.addEventListener('beforeunload', function(event) {
     if (!UJIAN.aktif || GUARD.navigasiResmi || UJIAN.selesaiDiproses) return;
+    kirimJawabanSegera_('tutup');
     tandaiKeluarPaksa_('Percobaan menutup / meninggalkan halaman ujian.');
     var pesan = 'Ujian masih berlangsung. Keluar sekarang dicatat sebagai pelanggaran.';
     event.preventDefault();

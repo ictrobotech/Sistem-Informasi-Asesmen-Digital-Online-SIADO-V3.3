@@ -94,6 +94,7 @@ var UJIAN = {
   pendingViolationEvents: {},
   processedViolationEvents: {},
   heartbeatBusy: false,
+  heartbeatGagal: 0,
   syncBusy: false,
   fullscreenActivated: false,
   heartbeatMs: 8000,
@@ -334,12 +335,18 @@ async function loadPublicConfig(forceRefresh, selectedOverride) {
   if (KONFIGURASI_PUBLIK_PROMISE_ && !forceRefresh) return KONFIGURASI_PUBLIK_PROMISE_;
   KONFIGURASI_PUBLIK_PROMISE_ = (async function() {
   try {
-    var result = await apiPeserta('getKonfigurasiPublik', { _ts: forceRefresh ? Date.now() : undefined });
+    var result = await apiPesertaBacaUlang_('getKonfigurasiPublik', {
+      _ts: forceRefresh ? Date.now() : undefined
+    }, 30000);
     if (!result.success) return;
     UJIAN.publicConfig = result;
     UJIAN.batasMerah = Math.max(1, Number(result.batasTimerMerahMenit || 5)) * 60;
-    UJIAN.heartbeatMs = Math.max(4000, Number(result.heartbeatSeconds || 8) * 1000);
-    UJIAN.syncMs = Math.max(8000, Number(result.questionSyncSeconds || 10) * 1000);
+    // Interval dari server; beri batas bawah dan jitter supaya ratusan
+    // perangkat tidak mengirim permintaan pada detik yang sama.
+    var detikHeartbeat = Number(result.heartbeatSeconds || 20);
+    var detikSync = Number(result.questionSyncSeconds || 30);
+    UJIAN.heartbeatMs = Math.max(15000, detikHeartbeat * 1000) + Math.floor(Math.random() * 2500);
+    UJIAN.syncMs = Math.max(20000, detikSync * 1000) + Math.floor(Math.random() * 4000);
     UJIAN.layarMatiGrace = Math.max(2, Math.min(30, Number(result.layarMatiGraceSeconds || 5)));
     UJIAN.guruMapel = String(result.guruMapel || '');
     UJIAN.kkm = Number(result.kkm || 75);
@@ -389,11 +396,14 @@ function applyLoginBackground_(background) {
 
 function startBrandingSync_() {
   if (UJIAN.brandingSyncId) clearInterval(UJIAN.brandingSyncId);
-  UJIAN.brandingSyncId = window.setInterval(syncBranding_, 10000);
+  // Logo/background cukup diperiksa tiap menit pada halaman login. Selama
+  // ujian berjalan pemeriksaan ini tidak berguna dan ikut membebani server.
+  UJIAN.brandingSyncId = window.setInterval(syncBranding_, 60000);
   window.setTimeout(syncBranding_, 900);
 }
 
 async function syncBranding_() {
+  if (UJIAN.aktif || UJIAN.peserta) return;
   if (UJIAN.brandingBusy || document.hidden) return;
   UJIAN.brandingBusy = true;
   try {
@@ -423,6 +433,29 @@ function tryRestoreSession() {
     mulaiAtauPulihkanUjian(true);
   } catch (error) {
     sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  }
+}
+
+/* Panggilan baca konfigurasi boleh diulang sekali saat respons hilang. */
+async function apiPesertaBacaUlang_(action, payload, batasMs) {
+  try {
+    return await apiPeserta(action, payload, batasMs);
+  } catch (error) {
+    if (!error || !error.timeout) throw error;
+    await new Promise(function(resolve) { window.setTimeout(resolve, 700); });
+    return apiPeserta(action, payload, batasMs);
+  }
+}
+
+async function kirimLoginPeserta_(payload) {
+  try {
+    return await apiPeserta('loginTerpadu', payload, 45000);
+  } catch (error) {
+    if (!error || !error.timeout) throw error;
+    await new Promise(function(resolve) { window.setTimeout(resolve, 800); });
+    // Aman diulang: server akan melanjutkan sesi yang mungkin sudah terbentuk
+    // ketika respons pertama terlambat/hilang, bukan membuat sesi ganda.
+    return apiPeserta('loginTerpadu', payload, 45000);
   }
 }
 
@@ -470,7 +503,7 @@ async function loginPeserta() {
      * `kunciUjian` agar akun guru yang memegang 2 mapel tidak tertukar. */
     var nilaiPilihanUjian = (document.getElementById('ujianPeserta') || {}).value || '';
     var opsiUjian = ujianDariKunci_(nilaiPilihanUjian);
-    var result = await apiPeserta('loginTerpadu', {
+    var result = await kirimLoginPeserta_({
       nama: '', kelas: kelas, username: username, password: password,
       pemilikUjian: opsiUjian ? String(opsiUjian.pemilik || '') : nilaiPilihanUjian,
       mapelUjian: opsiUjian ? String(opsiUjian.mapel || '') : '',
@@ -1355,6 +1388,7 @@ function terapkanPayloadUjian(result, initial) {
 
 function startExamLoops() {
   stopExamLoops();
+  UJIAN.heartbeatGagal = 0;
   UJIAN.lastTick = Date.now();
   UJIAN.timerId = window.setInterval(tickTimer, 300);
   UJIAN.heartbeatId = window.setInterval(sendHeartbeat, UJIAN.heartbeatMs);
@@ -1412,6 +1446,7 @@ async function sendHeartbeat() {
       remainingSeconds: UJIAN.remaining,
       timerRevision: UJIAN.timerRevision
     }));
+    UJIAN.heartbeatGagal = 0;
     if (!result.success) {
       handleExamErrorResult(result);
       return;
@@ -1450,7 +1485,14 @@ async function sendHeartbeat() {
       updateTimerUI();
     }
   } catch (error) {
-    pauseForRecovery('Koneksi ke server terputus. Tampilan dijeda; waktu resmi tetap dihitung oleh server.');
+    UJIAN.heartbeatGagal = (UJIAN.heartbeatGagal || 0) + 1;
+    // Satu gangguan sesaat tidak boleh langsung memunculkan layar jeda.
+    // Waktu resmi tetap dihitung server; jeda baru tampil setelah 2 gagal.
+    if (UJIAN.heartbeatGagal >= 2) {
+      pauseForRecovery('Koneksi ke server terputus. Tampilan dijeda; waktu resmi tetap dihitung oleh server.');
+    } else {
+      console.warn('Heartbeat tertunda:', error && error.message);
+    }
   } finally {
     UJIAN.heartbeatBusy = false;
   }

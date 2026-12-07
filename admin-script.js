@@ -151,6 +151,34 @@ function adminApi(action, payload) {
   });
 }
 
+/*
+ * Panggilan BACA yang aman untuk koneksi padat. Hanya mengulang ketika
+ * permintaan benar-benar gagal/timeout; jawaban server (success=false)
+ * tetap diproses apa adanya oleh pemanggil. Tidak dipakai untuk mutasi.
+ */
+function adminApiBaca_(action, payload, maksPercobaan) {
+  var sisa = Math.max(1, Number(maksPercobaan) || 2);
+  var percobaan = 0;
+  function coba() {
+    percobaan++;
+    return adminApi(action, payload).catch(function(error) {
+      if (percobaan >= sisa) throw error;
+      var jeda = 500 * percobaan;
+      return new Promise(function(resolve) { window.setTimeout(resolve, jeda); }).then(coba);
+    });
+  }
+  return coba();
+}
+
+/* Pesan kegagalan berkala dibatasi agar tidak menutupi layar tiap 15 detik. */
+var DATA_TERTUNDA_TERAKHIR_ = 0;
+function tampilkanDataTertunda_(pesan) {
+  var sekarang = Date.now();
+  if (sekarang - DATA_TERTUNDA_TERAKHIR_ < 60000) return;
+  DATA_TERTUNDA_TERAKHIR_ = sekarang;
+  if (typeof showToast === 'function') showToast(pesan, 'error');
+}
+
 function matikanRiwayatInputPanel_() {
   var ids = [
     'cariSoal','cariKartuSoal','cariMonitor','cariPelanggaran','cariPeserta','cariUraian',
@@ -344,6 +372,7 @@ function terimaHandoffPanel_() {
   try {
     if (!data || !data.adminToken) return false;
     if (data.expiresAt && new Date(data.expiresAt).getTime() < Date.now()) return false;
+    bersihkanDataAkunPanel_();
     ADMIN.token = data.adminToken;
     ADMIN.username = data.username || '';
     ADMIN.nama = data.nama || data.username || '';
@@ -1167,6 +1196,7 @@ async function tryRestoreAdminSession() {
       storageError.adminSessionInvalid = true;
       throw storageError;
     }
+    bersihkanDataAkunPanel_();
     ADMIN.token = saved.token;
     ADMIN.username = saved.username;
     ADMIN.nama = saved.nama || saved.username;
@@ -1233,6 +1263,8 @@ async function loginAdminPanel(event) {
     ADMIN.username = result.username;
     ADMIN.nama = result.nama || result.username;
     ADMIN.role = result.role || 'ADMIN';
+    // Akun baru tidak boleh mewarisi monitor/bank soal akun sebelumnya.
+    bersihkanDataAkunPanel_();
     // REVISI 2 mapel: simpan daftar mapel yang diampu bila server mengirimnya.
     ADMIN.mapelDiampu = pecahMapelGuru_(result.mapelDiampu || result.mapel || '');
     saveStoredAdminSession_({ token: ADMIN.token, username: ADMIN.username, nama: ADMIN.nama, role: ADMIN.role });
@@ -1276,8 +1308,42 @@ async function resetFilterStateSaatLogout_() {
   });
 }
 
+/*
+ * Buang seluruh data milik akun sebelumnya dari memori browser.
+ * Dipanggil saat logout / pergantian akun, BUKAN saat refresh berkala.
+ * Tanpa ini, bila permintaan akun baru gagal, monitor/bank soal akun lama
+ * dapat tampil sebagai "data terakhir" (terutama berbahaya pada monitor
+ * yang penyaring pemiliknya berada di server).
+ */
+function bersihkanDataAkunPanel_() {
+  if (typeof DATA_MENTAH !== 'undefined' && DATA_MENTAH) {
+    Object.keys(DATA_MENTAH).forEach(function(kunci) { DATA_MENTAH[kunci] = []; });
+  }
+  if (typeof KARTU_SOAL !== 'undefined' && KARTU_SOAL) {
+    KARTU_SOAL.data = [];
+    KARTU_SOAL.konteks = {};
+  }
+  ADMIN.questions = [];
+  ADMIN.teachers = [];
+  ADMIN.participants = [];
+  ADMIN.notifications = [];
+  ADMIN.settings = null;
+  ADMIN.mapelDiampu = [];
+  ADMIN.unreadNotif = 0;
+  if (typeof SOAL_KOSONG_BERUNTUN_ !== 'undefined') SOAL_KOSONG_BERUNTUN_ = 0;
+  if (typeof MONITOR_KOSONG_BERUNTUN_ !== 'undefined') MONITOR_KOSONG_BERUNTUN_ = 0;
+  // Kosongkan juga tabel yang mungkin masih menampilkan akun sebelumnya.
+  ['questionTable', 'monitorTable', 'pelanggaranTable', 'hasilTable',
+   'uraianTable', 'rekapTable', 'pesertaTable', 'guruTable', 'kartuSoalTable']
+    .forEach(function(id) {
+      var el = document.getElementById(id);
+      if (el) el.innerHTML = '';
+    });
+}
+
 async function adminLogout() {
   resetFilterStateSaatLogout_();
+  bersihkanDataAkunPanel_();
   try { if (ADMIN.token) await adminApi('logoutAdmin', {}); } catch (error) {}
   if (ADMIN.autoRefreshId) clearInterval(ADMIN.autoRefreshId);
   ADMIN.token = '';
@@ -1358,7 +1424,7 @@ function tampilkanHalamanLogin_(opsi) {
 function startAdminAutoRefresh() {
   if (ADMIN.autoRefreshId) clearInterval(ADMIN.autoRefreshId);
   ADMIN.autoRefreshId = setInterval(function() {
-    if (!ADMIN.token) return;
+    if (!ADMIN.token || document.hidden) return;
     loadDashboard();
     if (ADMIN.activeTab === 'monitor') loadMonitor();
     if (ADMIN.activeTab === 'pelanggaran') loadViolations();
@@ -1368,7 +1434,7 @@ function startAdminAutoRefresh() {
     if (ADMIN.activeTab === 'uraian' && !adaNilaiUraianDiedit_()) loadEssays();
     if (ADMIN.activeTab === 'notifikasi') loadNotifications();
     else loadNotificationBadge_();
-  }, 10000);
+  }, 15000);
 }
 
 function switchAdminTab(tab) {
@@ -1414,10 +1480,22 @@ function switchAdminTab(tab) {
 
 function applyDashboardSummary(summary) {
   summary = summary || {};
-  document.getElementById('sumSoal').textContent = summary.soalAktif || 0;
-  document.getElementById('sumAktif').textContent = summary.pesertaAktif || 0;
-  document.getElementById('sumSelesai').textContent = summary.selesai || 0;
-  document.getElementById('sumPelanggaran').textContent = summary.pelanggaran || 0;
+  // Respons yang tidak lengkap (mis. saat jaringan padat) TIDAK boleh
+  // mengosongkan angka yang sudah tampil. Nilai 0 yang sah tetap dipakai.
+  function pasang_(id, nilai) {
+    if (nilai === undefined || nilai === null || nilai === '') return;
+    var angka = Number(nilai);
+    var el = document.getElementById(id);
+    if (el) el.textContent = isFinite(angka) ? angka : 0;
+  }
+  var elSoal = document.getElementById('sumSoal');
+  if (elSoal && summary.soalAktif !== undefined && summary.soalAktif !== null && summary.soalAktif !== '') {
+    var angkaSoal = Number(summary.soalAktif);
+    elSoal.textContent = isFinite(angkaSoal) ? angkaSoal : 0;
+  }
+  pasang_('sumAktif', summary.pesertaAktif);
+  pasang_('sumSelesai', summary.selesai);
+  pasang_('sumPelanggaran', summary.pelanggaran);
 }
 
 function applySettingsData(setting) {
@@ -1557,7 +1635,13 @@ function setNilaiInput_(id, nilai) {
 
 async function loadAdminBootstrap() {
   try {
-    var result = await adminApi('getBootstrapAdmin', {});
+    // Bootstrap ringkas tidak membawa seluruh bank soal. Bila server belum
+    // memiliki aksi ini, jatuh ke bootstrap lama agar panel tetap bekerja.
+    var result = await adminApiBaca_('getBootstrapAdminRingkas', {}, 3);
+    if (!result || !result.success) {
+      var cadangan = await adminApiBaca_('getBootstrapAdmin', {}, 2);
+      if (cadangan && cadangan.success) result = cadangan;
+    }
     if (!result || !result.success) {
       guardAdminResult(result);
       var resultError = new Error((result && result.message) || 'Permintaan admin gagal.');
@@ -1567,15 +1651,16 @@ async function loadAdminBootstrap() {
     }
     applyDashboardSummary(result.summary);
     // Backend lama/baru dapat mengembalikan bank soal pada kunci `soal`
-    // atau `data`. Jangan menganggap `soal` selalu tersedia pada bootstrap;
-    // bila tidak ada, panel guru akan tampak kosong walaupun RPC
-    // siado.list_soal() sebenarnya mengembalikan data.
-    ADMIN.questions = rapikanSatuanDaftarSoal_(
-      (Array.isArray(result.soal) && result.soal.length)
-        ? result.soal
-        : (Array.isArray(result.data) ? result.data : (Array.isArray(result.soal) ? result.soal : [])));
-    DATA_MENTAH.soal = ADMIN.questions;
-    terapkanFilterSoal_();
+    // atau `data`. Bootstrap ringkas sengaja TIDAK membawa kunci itu; tabel
+    // dibiarkan pada keadaan memuat sampai loadQuestions() mengisi data.
+    // Dengan begitu kegagalan unduh bank soal tidak mengosongkan panel.
+    if (Array.isArray(result.soal) || Array.isArray(result.data)) {
+      ADMIN.questions = rapikanSatuanDaftarSoal_(
+        (Array.isArray(result.soal) && result.soal.length) ? result.soal :
+          (Array.isArray(result.data) ? result.data : []));
+      DATA_MENTAH.soal = ADMIN.questions;
+      terapkanFilterSoal_();
+    }
     applySettingsData(result.pengaturan);
     applyBrandingData_(result.branding);
     if (result.profil) {
@@ -1606,7 +1691,7 @@ async function loadDashboard() {
   if (!ADMIN.token || ADMIN.refreshBusy.dashboard) return;
   ADMIN.refreshBusy.dashboard = true;
   try {
-    var result = await adminApi('getDashboardAdmin', {});
+    var result = await adminApiBaca_('getDashboardAdmin', {}, 2);
     if (!guardAdminResult(result)) return;
     applyDashboardSummary(result.summary);
   } catch (error) { console.warn('Dashboard gagal:', error); }
@@ -4297,13 +4382,26 @@ function clearQuestionForm(prefix) {
   });
 }
 
-async function loadQuestions() {
+var SOAL_KOSONG_BERUNTUN_ = 0;
+async function loadQuestions(terimaKosong) {
   if (!ADMIN.token || ADMIN.refreshBusy.questions) return;
   ADMIN.refreshBusy.questions = true;
   try {
-    var result = await adminApi('getAllSoal', {});
+    var result = await adminApiBaca_('getAllSoal', {}, 3);
     if (!guardAdminResult(result)) return;
-    ADMIN.questions = rapikanSatuanDaftarSoal_(result.soal || result.data || []);
+    var mentah = Array.isArray(result.soal) ? result.soal :
+      (Array.isArray(result.data) ? result.data : null);
+    if (!mentah) throw new Error('Respons bank soal tidak lengkap.');
+    // Respons kosong yang datang sekali tidak langsung menghapus tampilan.
+    // Pengosongan yang memang disengaja tetap diterima pada penyegaran
+    // berikutnya, sehingga bukan mematikan fungsi hapus soal.
+    if (!terimaKosong && !mentah.length && (DATA_MENTAH.soal && DATA_MENTAH.soal.length) && SOAL_KOSONG_BERUNTUN_ < 1) {
+      SOAL_KOSONG_BERUNTUN_++;
+      tampilkanDataTertunda_('Bank soal menerima respons kosong sesaat. Data terakhir tetap ditampilkan.');
+      return;
+    }
+    SOAL_KOSONG_BERUNTUN_ = 0;
+    ADMIN.questions = rapikanSatuanDaftarSoal_(mentah);
     // Sumber data filter ikut diperbarui, supaya daftar yang tampil dan daftar yang dipakai
     // tombol Edit/Hapus selalu sama (sebelumnya filter memakai salinan lama dari bootstrap).
     DATA_MENTAH.soal = ADMIN.questions;
@@ -4314,7 +4412,11 @@ async function loadQuestions() {
     // REVISI 4: segarkan dropdown "Mapel tujuan" pada kartu Import Soal.
     segarkanMapelImport_();
   } catch (error) {
-    setTableMessage('questionTable', 'Gagal memuat bank soal.', 'fa-triangle-exclamation');
+    if ((ADMIN.questions && ADMIN.questions.length) || (DATA_MENTAH.soal && DATA_MENTAH.soal.length)) {
+      tampilkanDataTertunda_('Bank soal belum dapat diperbarui. Data terakhir tetap ditampilkan.');
+    } else {
+      setTableMessage('questionTable', 'Gagal memuat bank soal.', 'fa-triangle-exclamation');
+    }
   } finally { ADMIN.refreshBusy.questions = false; }
 }
 
@@ -5006,7 +5108,7 @@ async function deleteQuestion(id) {
   if (!setuju) return;
   try {
     var result = await apiWajib_('hapusSoal', { id_soal: id });
-    await segarkanSenyap_([loadQuestions, loadDashboard]);
+    await segarkanSenyap_([function() { return loadQuestions(true); }, loadDashboard]);
     var rincianHapus = [{ label: 'Nomor soal', nilai: '#' + String(id) }];
     if (result.berkasDihapus && result.berkasDihapus.length) {
       rincianHapus.push({ label: 'Berkas Storage dihapus', nilai: result.berkasDihapus.join(', ') });
@@ -5076,15 +5178,32 @@ function optionSummary(question) {
 }
 
 /* =============================== MONITOR =============================== */
-async function loadMonitor() {
+var MONITOR_KOSONG_BERUNTUN_ = 0;
+async function loadMonitor(terimaKosong) {
   if (!ADMIN.token || ADMIN.refreshBusy.monitor) return;
   ADMIN.refreshBusy.monitor = true;
   try {
-    var result = await adminApi('getSesiAktif', {});
+    var result = await adminApiBaca_('getSesiAktif', {}, 3);
     if (!guardAdminResult(result)) return;
-    DATA_MENTAH.monitor = result.data || [];
+    if (!Array.isArray(result.data)) throw new Error('Respons monitor tidak lengkap.');
+    // Satu respons kosong tidak boleh mengosongkan monitor yang sedang
+    // menampilkan peserta. Bila memang semua sesi sudah selesai, respons
+    // kosong berikutnya baru diterima.
+    if (!terimaKosong && !result.data.length && (DATA_MENTAH.monitor && DATA_MENTAH.monitor.length) && MONITOR_KOSONG_BERUNTUN_ < 1) {
+      MONITOR_KOSONG_BERUNTUN_++;
+      tampilkanDataTertunda_('Monitor menerima respons kosong sesaat. Data terakhir tetap ditampilkan.');
+      return;
+    }
+    MONITOR_KOSONG_BERUNTUN_ = 0;
+    DATA_MENTAH.monitor = result.data;
     terapkanFilterMonitor_();
-  } catch (error) { setTableMessage('monitorTable', 'Gagal memuat monitor peserta.', 'fa-triangle-exclamation'); }
+  } catch (error) {
+    if (DATA_MENTAH.monitor && DATA_MENTAH.monitor.length) {
+      tampilkanDataTertunda_('Monitor belum dapat diperbarui. Data terakhir tetap ditampilkan.');
+    } else {
+      setTableMessage('monitorTable', 'Gagal memuat monitor peserta.', 'fa-triangle-exclamation');
+    }
+  }
   finally { ADMIN.refreshBusy.monitor = false; }
 }
 
@@ -5690,7 +5809,7 @@ async function loadSettings() {
   if (!ADMIN.token || ADMIN.refreshBusy.settings) return;
   ADMIN.refreshBusy.settings = true;
   try {
-    var result = await adminApi('getPengaturanAdmin', {});
+    var result = await adminApiBaca_('getPengaturanAdmin', {}, 2);
     if (!guardAdminResult(result)) return;
     applySettingsData(result.data);
     applyBrandingData_(result.branding);
@@ -6781,7 +6900,7 @@ async function deleteAllQuestions() {
         gagalList.push('#' + target[i].id_soal + ': ' + (error.message || error));
       }
     }
-    await segarkanSenyap_([loadQuestions, loadDashboard]);
+    await segarkanSenyap_([function() { return loadQuestions(true); }, loadDashboard]);
     var sisa = (DATA_MENTAH.soal || []).length;
     var rincianHapus = [
       { label: 'Dihapus', nilai: String(berhasil) },
@@ -8866,14 +8985,36 @@ function isiPilihanMapelImport_() {
   var el = document.getElementById('importSoalMapel');
   if (!el) return;
   var sebelum = String(el.value || '').trim();
-  var daftar = daftarMapelMilik_(mapelAktifTerpilih_() || (ADMIN.settings && ADMIN.settings.mapel) || '');
+  var aktif = String(mapelAktifTerpilih_() || (ADMIN.settings && (ADMIN.settings.mapelAktif || ADMIN.settings.mapel)) || '').trim();
+  // Bila admin sudah menetapkan mapel tugas akun ini, daftar import dibatasi
+  // pada mapel tugas tersebut. Mapel aktif yang tidak ada di daftar berarti
+  // pengaturan belum sinkron -> jangan dipakai sebagai tujuan import, beri
+  // peringatan (lihat bawah) supaya soal tidak masuk ke mapel yang bukan tugas.
+  var ditetapkan = (ADMIN.mapelDiampu || []).filter(function(m) { return String(m || '').trim(); });
+  var daftar = ditetapkan.length ? ditetapkan.slice() : daftarMapelMilik_(aktif);
   var html = daftar.map(function(m) {
     return '<option value="' + escapeAdmin(m) + '">' + escapeAdmin(m) + '</option>';
   }).join('');
   if (!daftar.length) html = '<option value="">Belum ada mapel — tetapkan di Pengaturan</option>';
   el.innerHTML = html;
+  // Urutan pilihan: nilai yang tadi dipilih -> MAPEL AKTIF di Pengaturan ->
+  // pilihan pertama. Tanpa langkah kedua, akun dengan beberapa mapel selalu
+  // kembali ke mapel pertama pada daftar (mis. PAI) walau mapel aktifnya PKN,
+  // sehingga soal hasil import bisa masuk ke mapel yang salah.
   var cocok = daftar.filter(function(m) { return m.toLowerCase() === sebelum.toLowerCase(); })[0];
-  el.value = cocok || daftar[0] || '';
+  var cocokAktif = daftar.filter(function(m) { return m.toLowerCase() === aktif.toLowerCase(); })[0];
+  el.value = cocok || cocokAktif || daftar[0] || '';
+  // peringatan kecil bila mapel aktif belum ada di daftar (pengaturan belum disimpan)
+  var pesanMapel = document.getElementById('importSoalMapelInfo');
+  if (pesanMapel) {
+    if (aktif && !cocokAktif) {
+      pesanMapel.textContent = 'Mapel aktif "' + aktif + '" belum tersimpan di Pengaturan; pilihan di atas masih mapel lain. Simpan Pengaturan dulu bila ingin mengimport ke mapel aktif.';
+      pesanMapel.style.display = '';
+    } else {
+      pesanMapel.textContent = '';
+      pesanMapel.style.display = 'none';
+    }
+  }
 }
 
 /**
@@ -11175,8 +11316,12 @@ function setKonteksKartuSoal_(info) {
       escapeAdmin((info && info.message) || 'Ubah Jenis Ujian pada menu Pengaturan ke STS atau SAS.');
     return;
   }
-  var lengkap = (KARTU_SOAL.data || []).filter(kartuSoalLengkap_).length;
-  var total = (KARTU_SOAL.data || []).length;
+  // Hitung hanya soal yang memang milik akun ini (sama dengan tabelnya).
+  var milikAkun = (KARTU_SOAL.data || []).filter(function(q) {
+    return soalMilikAkun_(q) && soalMapelTugas_(q);
+  });
+  var lengkap = milikAkun.filter(kartuSoalLengkap_).length;
+  var total = milikAkun.length;
   // REVISI 2026-09-26: konteks panel hanya menampilkan satu baris kelengkapan —
   // HIJAU bila seluruh butir sudah lengkap, KUNING/ORANGE bila masih ada yang
   // belum. (Judul "Kartu Soal · Mata pelajaran" dan baris tujuan dihapus.)
@@ -11202,10 +11347,69 @@ function kartuBerTujuan_(row) {
 }
 
 /** Menyaring butir kartu soal berdasarkan kata kunci dan kelengkapan. */
+/**
+ * Daftar mapel tugas akun ini menurut PANEL, bukan hanya mapel yang sedang
+ * aktif di Pengaturan.
+ *
+ * Sumber berurutan (dari yang paling lengkap):
+ *   1. ADMIN.mapelDiampu      - dari profil / info_mapel_guru (mis. "PAI | informatika | PKN")
+ *   2. ADMIN.infoMapelGuru_.mapelAkun
+ *   3. ADMIN.settings.mapel + mapel aktif
+ * Ditambah mapel dari soal yang sudah dimuat (bila akun memang memegangnya).
+ *
+ * Kenapa perlu: daftar soal dari server (siado.list_soal) hanya berisi soal
+ * MILIK akun ini dan hanya mencakup mapel yang diampu (dibuktikan di LIVE:
+ * akun "nazar" -> 75 soal PAI, 0 soal PKN; soal PKN 59 butir milik "diah").
+ * Daftar itu tidak pernah membawa soal milik guru lain, tetapi TAMPILAN panel
+ * tetap harus menyaring sendiri: data lama dari akun sebelumnya dapat tertinggal
+ * di memori browser sampai halaman dimuat ulang.
+ */
+function mapelTugasAkun_() {
+  var daftar = [];
+  function tambah(nilai) {
+    String(nilai || '').split('|').forEach(function(potong) {
+      var bersih = String(potong || '').trim();
+      if (!bersih) return;
+      var ada = daftar.some(function(x) { return x.toLowerCase() === bersih.toLowerCase(); });
+      if (!ada) daftar.push(bersih);
+    });
+  }
+  (ADMIN.mapelDiampu || []).forEach(tambah);
+  if (ADMIN.infoMapelGuru_ && ADMIN.infoMapelGuru_.mapelAkun) tambah(ADMIN.infoMapelGuru_.mapelAkun);
+  var s = ADMIN.settings || {};
+  tambah(s.mapel);
+  tambah(s.mapelAktif);
+  try { tambah(mapelAktifTerpilih_()); } catch (abaikan) {}
+  return daftar;
+}
+
+/** Apakah soal milik akun ini? Soal tanpa pemilik dianggap boleh (data lama). */
+function soalMilikAkun_(soal) {
+  var pemilik = String((soal && soal.pemilik) || '').trim().toLowerCase();
+  if (!pemilik) return true;
+  if (ADMIN.isAdmin) return true;
+  return pemilik === String(ADMIN.username || '').trim().toLowerCase();
+}
+
+/** Apakah mapel soal termasuk mapel tugas akun? Soal tanpa mapel dibiarkan. */
+function soalMapelTugas_(soal) {
+  if (ADMIN.isAdmin) return true;
+  var mapel = String((soal && soal.mapel) || '').trim();
+  if (!mapel) return true;
+  var tugas = mapelTugasAkun_();
+  if (!tugas.length) return true;
+  return tugas.some(function(m) { return cocokFilterMapel_(mapel, m); });
+}
+
 function terapkanFilterKartuSoal_() {
   var kueri = kueriFilter_('cariKartuSoal');
   var lengkap = nilaiFilter_('filterKartuLengkap');
-  var rows = KARTU_SOAL.data.slice();
+  // PENYARING AKUN: buang soal milik akun lain dan mapel di luar tugas akun.
+  // Tanpa ini, sisa data akun sebelumnya (mis. guru PKN) masih bisa tampil di
+  // Kartu Soal akun ini sampai halaman dimuat ulang.
+  var rows = (KARTU_SOAL.data || []).filter(function(q) {
+    return soalMilikAkun_(q) && soalMapelTugas_(q);
+  });
   if (lengkap === 'lengkap') rows = rows.filter(kartuSoalLengkap_);
   if (lengkap === 'belum') rows = rows.filter(function(r) { return !kartuSoalLengkap_(r); });
   // REVISI 2026-09-26: fokus kelengkapan Tujuan Pembelajaran.
@@ -11230,7 +11434,15 @@ function kelasRataTeksKartuSoal_(nilai) {
 
 function renderKartuSoalTable_(rows) {
   if (!rows.length) {
-    setTableMessage('kartuSoalTable', 'Belum ada soal pada bank soal. Tambahkan soal terlebih dahulu di menu Kelola Soal.', 'fa-inbox');
+    var tugas = mapelTugasAkun_();
+    var mapelAktif = '';
+    try { mapelAktif = mapelDiujikan_(); } catch (abaikan) {}
+    var pesan = 'Belum ada soal milik akun ini';
+    if (tugas.length) pesan += ' untuk mapel tugas Anda (' + tugas.join(' | ') + ')';
+    pesan += '. Tambahkan atau import soal di menu Kelola Soal';
+    if (mapelAktif) pesan += ' — soal yang diimport masuk ke mapel aktif "' + mapelAktif + '"';
+    pesan += '.';
+    setTableMessage('kartuSoalTable', pesan, 'fa-inbox');
     return;
   }
   var html = '<table class="admin-table"><thead><tr><th>No</th><th>Butir Soal</th><th>Tipe</th>' +

@@ -339,6 +339,12 @@ async function loadPublicConfig(forceRefresh, selectedOverride) {
     ? selectedOverride
     : ((document.getElementById('ujianPeserta') || {}).value || '');
   var selectedRombel = (document.getElementById('kelasPeserta') || {}).value || '';
+  /* LANGKAH 79: respons konfigurasi dapat tiba setelah peserta memilih.
+     Nilai yang ditangkap di awal permintaan sudah basi dan tidak boleh
+     menimpa pilihan terbaru. Pengecualiannya ialah selectedOverride dari
+     alur login, yang memang harus dipertahankan bila dropdown baru saja
+     dikosongkan oleh penyegaran lain. */
+  var overrideUjianEksplisit = typeof selectedOverride === 'string';
   KONFIGURASI_PUBLIK_PROMISE_ = (async function() {
     var berhasil = false;
     try {
@@ -372,18 +378,21 @@ async function loadPublicConfig(forceRefresh, selectedOverride) {
         isiPilihanRombel_(UJIAN.daftarRombel, rombelSekarang || selectedRombel);
       }
       UJIAN.daftarUjian = result.daftarUjian || [];
-      /* LANGKAH 73: tampilkan rombel/mapel SEBELUM menunggu RPC batas kelas.
-         Sebelumnya satu RPC tambahan yang lambat membuat seluruh dropdown
-         terlihat kosong walaupun konfigurasi utama sudah diterima. */
-      isiPilihanUjian_(UJIAN.daftarUjian, selectedUjian);
+      /* LANGKAH 73 + 79: tampilkan rombel/mapel SEBELUM menunggu RPC batas
+         kelas. Saat merender, pilihan terbaru di layar selalu didahulukan;
+         selectedOverride hanya menjadi cadangan untuk penyegaran login. */
+      var ujianSaatRespons = (document.getElementById('ujianPeserta') || {}).value || '';
+      isiPilihanUjian_(UJIAN.daftarUjian,
+        ujianSaatRespons || (overrideUjianEksplisit ? selectedUjian : ''));
       await Promise.race([
         tempelBatasKelasUjian_(UJIAN.daftarUjian),
         new Promise(function(resolve) { window.setTimeout(resolve, 8000); })
       ]);
-      // Pertahankan pilihan yang mungkin sudah dibuat peserta selama menunggu
-      // pemeriksaan batas kelas; jangan kembalikan dropdown ke nilai lama.
+      // Peserta dapat memilih atau mengganti ujian selama menunggu RPC batas
+      // kelas. Jangan kembalikan dropdown ke nilai lama dari awal permintaan.
       var pilihUjianSekarang = (document.getElementById('ujianPeserta') || {}).value || '';
-      isiPilihanUjian_(UJIAN.daftarUjian, pilihUjianSekarang || selectedUjian);
+      isiPilihanUjian_(UJIAN.daftarUjian,
+        pilihUjianSekarang || (overrideUjianEksplisit ? selectedUjian : ''));
       applyBrandingData_(result.branding);
       applyLoginBackground_(result.loginBackground);
       terapkanTema_(result.tema);
@@ -534,15 +543,18 @@ async function loginPeserta() {
       setLoginMessage('Ujian yang dipilih baru saja berubah atau belum tersinkron. Muat ulang daftar ujian lalu pilih kembali.', 'error');
       return;
     }
-    /* LANGKAH 77: gunakan rombel yang masih tampil setelah penyegaran.
+    /* LANGKAH 77 + 78: gunakan rombel yang masih tampil setelah penyegaran.
        Jangan mengirim nilai lama yang mungkin sudah tidak diizinkan untuk
-       ujian terpilih. */
-    var kelasSetelahRefresh = (document.getElementById('kelasPeserta') || {}).value || '';
-    if (!kelasSetelahRefresh) {
-      setLoginMessage('Pilih rombel/kelas Anda terlebih dahulu.', 'error');
-      return;
+       ujian terpilih. Mode panel tidak memakai rombel sama sekali, jadi cek
+       ini hanya berlaku bagi peserta. */
+    if (!modePanelAktif_()) {
+      var kelasSetelahRefresh = (document.getElementById('kelasPeserta') || {}).value || '';
+      if (!kelasSetelahRefresh) {
+        setLoginMessage('Pilih rombel/kelas Anda terlebih dahulu.', 'error');
+        return;
+      }
+      kelas = kelasSetelahRefresh;
     }
-    kelas = kelasSetelahRefresh;
     /* Menentukan ujian mana yang akan dikerjakan. `pemilikUjian` tetap
      * dikirim (kompatibel dengan server lama), ditambah `mapelUjian` dan
      * `kunciUjian` agar akun guru yang memegang 2 mapel tidak tertukar. */

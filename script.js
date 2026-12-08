@@ -105,8 +105,10 @@ var UJIAN = {
   dirtyAnswers: {},
   flushTimerId: null,
   flushIntervalId: null,
+  flushRetryId: null,
   flushBusy: false,
   flushPromise: null,
+  simpanGagal: 0,
   // REVISI KEAMANAN: masa tenggang layar HP mati (mobile). Layar yang hidup
   // kembali sebelum batas waktu tidak dihitung pelanggaran.
   layarMatiTimer: null,
@@ -336,6 +338,7 @@ async function loadPublicConfig(forceRefresh, selectedOverride) {
   var selectedUjian = typeof selectedOverride === 'string'
     ? selectedOverride
     : ((document.getElementById('ujianPeserta') || {}).value || '');
+  var selectedRombel = (document.getElementById('kelasPeserta') || {}).value || '';
   KONFIGURASI_PUBLIK_PROMISE_ = (async function() {
     var berhasil = false;
     try {
@@ -360,7 +363,14 @@ async function loadPublicConfig(forceRefresh, selectedOverride) {
       // Simpan daftar asli sekolah. Dropdown boleh menampilkan subset sesuai
       // mapel, tetapi daftar sumber tidak boleh tertimpa oleh subset tersebut.
       UJIAN.semuaRombel = UJIAN.daftarRombel.slice();
-      if (UJIAN.daftarRombel.length) isiPilihanRombel_(UJIAN.daftarRombel, '');
+      /* LANGKAH 77: penyegaran konfigurasi saat login tidak boleh mengosongkan
+         rombel yang sudah dipilih. Simpan nilai saat respons tiba, bukan hanya
+         nilai ketika permintaan dimulai, karena peserta dapat memilih selama
+         permintaan berlangsung. */
+      var rombelSekarang = (document.getElementById('kelasPeserta') || {}).value || '';
+      if (UJIAN.daftarRombel.length) {
+        isiPilihanRombel_(UJIAN.daftarRombel, rombelSekarang || selectedRombel);
+      }
       UJIAN.daftarUjian = result.daftarUjian || [];
       /* LANGKAH 73: tampilkan rombel/mapel SEBELUM menunggu RPC batas kelas.
          Sebelumnya satu RPC tambahan yang lambat membuat seluruh dropdown
@@ -524,6 +534,15 @@ async function loginPeserta() {
       setLoginMessage('Ujian yang dipilih baru saja berubah atau belum tersinkron. Muat ulang daftar ujian lalu pilih kembali.', 'error');
       return;
     }
+    /* LANGKAH 77: gunakan rombel yang masih tampil setelah penyegaran.
+       Jangan mengirim nilai lama yang mungkin sudah tidak diizinkan untuk
+       ujian terpilih. */
+    var kelasSetelahRefresh = (document.getElementById('kelasPeserta') || {}).value || '';
+    if (!kelasSetelahRefresh) {
+      setLoginMessage('Pilih rombel/kelas Anda terlebih dahulu.', 'error');
+      return;
+    }
+    kelas = kelasSetelahRefresh;
     /* Menentukan ujian mana yang akan dikerjakan. `pemilikUjian` tetap
      * dikirim (kompatibel dengan server lama), ditambah `mapelUjian` dan
      * `kunciUjian` agar akun guru yang memegang 2 mapel tidak tertukar. */
@@ -1422,6 +1441,12 @@ function startExamLoops() {
   // REVISI 3.4: seluruh penjaga keamanan tampilan soal dipasang di sini agar
   // aktif untuk ujian baru maupun sesi yang dipulihkan.
   aktifkanModeUjianAman_();
+  /* Setelah jaringan pulih/Lanjutkan, kirim ulang jawaban yang masih tertunda.
+     Sebelumnya interval flush ikut berhenti saat jeda dan tidak dinyalakan
+     lagi, sehingga jawaban terakhir bisa tertinggal sampai peserta menjawab
+     soal lain. */
+  UJIAN.simpanGagal = 0;
+  if (Object.keys(UJIAN.dirtyAnswers || {}).length) jadwalkanFlushJawaban_();
   sendHeartbeat();
 }
 
@@ -1431,9 +1456,10 @@ function stopExamLoops() {
   if (UJIAN.syncId) clearInterval(UJIAN.syncId);
   if (UJIAN.flushTimerId) clearTimeout(UJIAN.flushTimerId);
   if (UJIAN.flushIntervalId) clearInterval(UJIAN.flushIntervalId);
+  if (UJIAN.flushRetryId) clearTimeout(UJIAN.flushRetryId);
   batalTenggangLayarMati_();
   UJIAN.timerId = UJIAN.heartbeatId = UJIAN.syncId = null;
-  UJIAN.flushTimerId = UJIAN.flushIntervalId = null;
+  UJIAN.flushTimerId = UJIAN.flushIntervalId = UJIAN.flushRetryId = null;
   // Penjaga keamanan hanya dilepas bila ujian benar-benar berakhir; saat
   // startExamLoops memanggil ulang fungsi ini, UJIAN.aktif masih true.
   if (!UJIAN.aktif) matikanModeUjianAman_();
@@ -2004,11 +2030,27 @@ function flushJawaban_() {
           delete UJIAN.dirtyAnswers[item.id_soal];
         }
       });
+      UJIAN.simpanGagal = 0;
       setSaveStatus(Object.keys(UJIAN.dirtyAnswers).length ? 'saving' : 'saved');
       return result;
     } catch (error) {
       setSaveStatus('error');
-      pauseForRecovery('Koneksi atau server bermasalah saat menyimpan jawaban. Tampilan dijeda; waktu resmi tetap dihitung oleh server.');
+      UJIAN.simpanGagal = Number(UJIAN.simpanGagal || 0) + 1;
+      if (UJIAN.simpanGagal < 3) {
+        /* Jaringan sesaat: simpan status gagal, tetapi jangan langsung
+           mem dettagkan ujian. Jawaban masih ada di dirtyAnswers dan dicoba
+           lagi otomatis. */
+        var jedaUlang = 1500 * UJIAN.simpanGagal;
+        console.warn('Simpan jawaban gagal, mencoba ulang:', error && error.message);
+        if (UJIAN.flushRetryId) clearTimeout(UJIAN.flushRetryId);
+        UJIAN.flushRetryId = setTimeout(function() {
+          UJIAN.flushRetryId = null;
+          if (UJIAN.aktif && !UJIAN.jeda) flushJawaban_();
+        }, jedaUlang);
+      } else {
+        pauseForRecovery('Koneksi atau server bermasalah saat menyimpan jawaban. ' +
+          'Jawaban yang belum terkirim masih tersimpan di tampilan ini dan akan dikirim ulang setelah Lanjutkan.');
+      }
       throw error;
     } finally {
       UJIAN.flushBusy = false;

@@ -112,7 +112,7 @@ function clearStoredAdminSession_() {
   } catch (error) {}
 }
 
-function adminApi(action, payload) {
+function adminApi(action, payload, batasMs) {
   var data = payload || {};
   data.action = action;
   if (ADMIN.token) data.adminToken = ADMIN.token;
@@ -126,7 +126,7 @@ function adminApi(action, payload) {
       selesai = true;
       reject(new Error('Server tidak merespons untuk "' + action +
         '". Periksa koneksi internet, lalu muat ulang halaman. Data mungkin sudah tersimpan.'));
-    }, 45000);
+    }, Math.max(5000, Number(batasMs) || 45000));
 
     google.script.run
       .withSuccessHandler(function(hasil) {
@@ -1231,6 +1231,24 @@ async function tryRestoreAdminSession() {
   }
 }
 
+/* Login panel boleh diulang sekali saat gangguan jaringan sesaat. Jawaban
+ * server berupa success=false (mis. password salah) tidak diulang. */
+async function loginPanelCobaUlang_(username, password) {
+  var galatTerakhir = null;
+  for (var percobaan = 1; percobaan <= 2; percobaan++) {
+    if (percobaan === 2) {
+      setAdminLoginMessage('Server lambat merespons. Mencoba menghubungi sekali lagi...', 'error');
+      await new Promise(function(resolve) { window.setTimeout(resolve, 800); });
+    }
+    try {
+      return await adminApi('loginTerpadu', { username: username, password: password }, 20000);
+    } catch (error) {
+      galatTerakhir = error;
+    }
+  }
+  throw galatTerakhir;
+}
+
 async function loginAdminPanel(event) {
   event.preventDefault();
   var username = document.getElementById('adminUsername').value.trim();
@@ -1241,7 +1259,7 @@ async function loginAdminPanel(event) {
   }
   document.getElementById('adminLoginButton').disabled = true;
   try {
-    var result = await adminApi('loginTerpadu', { username: username, password: password });
+    var result = await loginPanelCobaUlang_(username, password);
     if (!result.success) {
       setAdminLoginMessage(result.message || 'Login gagal.', 'error');
       // REVISI 6: bila salah, kolom dikosongkan kembali (default) dan tidak
@@ -1284,7 +1302,15 @@ async function loginAdminPanel(event) {
       openAdminPanel_();
       showToast('Login berhasil, tetapi data awal belum dapat dimuat. Coba refresh saat koneksi stabil.', 'error');
     } else {
-      setAdminLoginMessage('Gagal menghubungi server admin.', 'error');
+      var pesanGalat = String((error && error.message) || error || '');
+      console.warn('Login panel gagal:', error);
+      if (/server tidak merespons|failed to fetch|networkerror|load failed|pustaka supabase/i.test(pesanGalat)) {
+        setAdminLoginMessage('Tidak dapat menghubungi server setelah 2 percobaan. ' +
+          'Periksa internet/DNS perangkat ini. Bila perangkat lain bisa login, coba ganti Wi-Fi/data seluler.', 'error');
+      } else {
+        setAdminLoginMessage('Gagal menghubungi server admin' +
+          (pesanGalat ? ': ' + pesanGalat : '.'), 'error');
+      }
     }
   } finally {
     document.getElementById('adminLoginButton').disabled = false;

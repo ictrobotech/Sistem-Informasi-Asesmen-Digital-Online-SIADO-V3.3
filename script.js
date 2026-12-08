@@ -333,40 +333,66 @@ async function loadPublicConfig(forceRefresh, selectedOverride) {
   // Jangan biarkan daftar ujian lama (terutama saat admin mengganti mapel aktif)
   // bertahan setelah tab kembali dari background atau halaman dimuat ulang.
   if (KONFIGURASI_PUBLIK_PROMISE_ && !forceRefresh) return KONFIGURASI_PUBLIK_PROMISE_;
+  var selectedUjian = typeof selectedOverride === 'string'
+    ? selectedOverride
+    : ((document.getElementById('ujianPeserta') || {}).value || '');
   KONFIGURASI_PUBLIK_PROMISE_ = (async function() {
-  try {
-    var result = await apiPesertaBacaUlang_('getKonfigurasiPublik', {
-      _ts: forceRefresh ? Date.now() : undefined
-    }, 30000);
-    if (!result.success) return;
-    UJIAN.publicConfig = result;
-    UJIAN.batasMerah = Math.max(1, Number(result.batasTimerMerahMenit || 5)) * 60;
-    // Interval dari server; beri batas bawah dan jitter supaya ratusan
-    // perangkat tidak mengirim permintaan pada detik yang sama.
-    var detikHeartbeat = Number(result.heartbeatSeconds || 20);
-    var detikSync = Number(result.questionSyncSeconds || 30);
-    UJIAN.heartbeatMs = Math.max(15000, detikHeartbeat * 1000) + Math.floor(Math.random() * 2500);
-    UJIAN.syncMs = Math.max(20000, detikSync * 1000) + Math.floor(Math.random() * 4000);
-    UJIAN.layarMatiGrace = Math.max(2, Math.min(30, Number(result.layarMatiGraceSeconds || 5)));
-    UJIAN.guruMapel = String(result.guruMapel || '');
-    UJIAN.kkm = Number(result.kkm || 75);
-    UJIAN.daftarRombel = result.daftarRombel || [];
-    // Simpan daftar asli sekolah. Dropdown boleh menampilkan subset sesuai
-    // mapel, tetapi daftar sumber tidak boleh tertimpa oleh subset tersebut.
-    UJIAN.semuaRombel = UJIAN.daftarRombel.slice();
-    if (UJIAN.daftarRombel.length) isiPilihanRombel_(UJIAN.daftarRombel, '');
-    var selectedUjian = typeof selectedOverride === 'string'
-      ? selectedOverride
-      : ((document.getElementById('ujianPeserta') || {}).value || '');
-    UJIAN.daftarUjian = result.daftarUjian || [];
-    await tempelBatasKelasUjian_(UJIAN.daftarUjian);
-    isiPilihanUjian_(UJIAN.daftarUjian, selectedUjian);
-    applyBrandingData_(result.branding);
-    applyLoginBackground_(result.loginBackground);
-    terapkanTema_(result.tema);
-  } catch (error) {
-    console.warn('Konfigurasi publik gagal dibaca:', error);
-  }
+    var berhasil = false;
+    try {
+      var result = await apiPesertaBacaUlang_('getKonfigurasiPublik', {
+        _ts: forceRefresh ? Date.now() : undefined
+      }, 30000);
+      if (!result || !result.success) {
+        throw new Error((result && result.message) || 'Server tidak mengirim konfigurasi ujian.');
+      }
+      UJIAN.publicConfig = result;
+      UJIAN.batasMerah = Math.max(1, Number(result.batasTimerMerahMenit || 5)) * 60;
+      // Interval dari server; beri batas bawah dan jitter supaya ratusan
+      // perangkat tidak mengirim permintaan pada detik yang sama.
+      var detikHeartbeat = Number(result.heartbeatSeconds || 20);
+      var detikSync = Number(result.questionSyncSeconds || 30);
+      UJIAN.heartbeatMs = Math.max(15000, detikHeartbeat * 1000) + Math.floor(Math.random() * 2500);
+      UJIAN.syncMs = Math.max(20000, detikSync * 1000) + Math.floor(Math.random() * 4000);
+      UJIAN.layarMatiGrace = Math.max(2, Math.min(30, Number(result.layarMatiGraceSeconds || 5)));
+      UJIAN.guruMapel = String(result.guruMapel || '');
+      UJIAN.kkm = Number(result.kkm || 75);
+      UJIAN.daftarRombel = result.daftarRombel || [];
+      // Simpan daftar asli sekolah. Dropdown boleh menampilkan subset sesuai
+      // mapel, tetapi daftar sumber tidak boleh tertimpa oleh subset tersebut.
+      UJIAN.semuaRombel = UJIAN.daftarRombel.slice();
+      if (UJIAN.daftarRombel.length) isiPilihanRombel_(UJIAN.daftarRombel, '');
+      UJIAN.daftarUjian = result.daftarUjian || [];
+      /* LANGKAH 73: tampilkan rombel/mapel SEBELUM menunggu RPC batas kelas.
+         Sebelumnya satu RPC tambahan yang lambat membuat seluruh dropdown
+         terlihat kosong walaupun konfigurasi utama sudah diterima. */
+      isiPilihanUjian_(UJIAN.daftarUjian, selectedUjian);
+      await Promise.race([
+        tempelBatasKelasUjian_(UJIAN.daftarUjian),
+        new Promise(function(resolve) { window.setTimeout(resolve, 8000); })
+      ]);
+      // Pertahankan pilihan yang mungkin sudah dibuat peserta selama menunggu
+      // pemeriksaan batas kelas; jangan kembalikan dropdown ke nilai lama.
+      var pilihUjianSekarang = (document.getElementById('ujianPeserta') || {}).value || '';
+      isiPilihanUjian_(UJIAN.daftarUjian, pilihUjianSekarang || selectedUjian);
+      applyBrandingData_(result.branding);
+      applyLoginBackground_(result.loginBackground);
+      terapkanTema_(result.tema);
+      berhasil = true;
+      if (UJIAN.konfigurasiGagal) setLoginMessage('', '');
+      UJIAN.konfigurasiGagal = 0;
+    } catch (error) {
+      console.warn('Konfigurasi publik gagal dibaca:', error);
+      UJIAN.konfigurasiGagal = Number(UJIAN.konfigurasiGagal || 0) + 1;
+      setLoginMessage('Data rombel/ujian belum dapat dimuat. Periksa koneksi; halaman akan mencoba lagi.', 'error');
+      if (!UJIAN.aktif && !UJIAN.peserta && UJIAN.konfigurasiGagal <= 2) {
+        window.setTimeout(function() {
+          loadPublicConfig(true, selectedUjian);
+        }, 2500);
+      }
+    } finally {
+      // Kegagalan sesaat tidak boleh mengunci dropdown kosong selamanya.
+      if (!berhasil) KONFIGURASI_PUBLIK_PROMISE_ = null;
+    }
   })();
   return KONFIGURASI_PUBLIK_PROMISE_;
 }

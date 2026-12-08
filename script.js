@@ -139,6 +139,24 @@ var splitTimer = null;
  * kegagalan selalu muncul sebagai pesan yang bisa ditindaklanjuti.
  */
 var BATAS_WAKTU_API_PESERTA_MS = 30000;
+/* LANGKAH 83: JEDA hanya untuk jaringan perangkat */
+
+/* LANGKAH 83: bedakan peramban benar-benar offline dari server yang lambat.
+ * navigator.onLine bisa true ketika jalur ke Supabase lambat; keadaan itu
+ * tidak boleh menghentikan tampilan ujian. Event `offline` tetap menjadi
+ * pemicu utama layar jeda. */
+var PERINGATAN_KONEKSI_TERAKHIR_ = 0;
+function jaringanBenarBenarOffline_() {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+function beriPeringatanKoneksi_(pesan) {
+  var sekarang = Date.now();
+  if (sekarang - PERINGATAN_KONEKSI_TERAKHIR_ < 30000) return;
+  PERINGATAN_KONEKSI_TERAKHIR_ = sekarang;
+  if (typeof tampilkanToastPeserta_ === 'function') {
+    tampilkanToastPeserta_(pesan, true);
+  }
+}
 
 function apiPeserta(action, payload, batasMs) {
   var data = payload || {};
@@ -1550,12 +1568,18 @@ async function sendHeartbeat() {
     }
   } catch (error) {
     UJIAN.heartbeatGagal = (UJIAN.heartbeatGagal || 0) + 1;
-    // Satu gangguan sesaat tidak boleh langsung memunculkan layar jeda.
-    // Waktu resmi tetap dihitung server; jeda baru tampil setelah 2 gagal.
-    if (UJIAN.heartbeatGagal >= 2) {
-      pauseForRecovery('Koneksi ke server terputus. Tampilan dijeda; waktu resmi tetap dihitung oleh server.');
+    /* LANGKAH 83: JEDA hanya untuk peramban yang benar-benar offline.
+       Server lambat/timeout tidak boleh menghentikan ujian. Heartbeat tetap
+       dijalankan; bila server menjawab lagi, penghitung kembali nol. */
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      pauseForRecovery('Koneksi internet terputus. Tampilan dijeda; waktu resmi tetap dihitung oleh server.');
     } else {
-      console.warn('Heartbeat tertunda:', error && error.message);
+      console.warn('Heartbeat tertunda (server/jalur lambat):', error && error.message);
+      if (UJIAN.heartbeatGagal === 2) {
+        if (typeof beriPeringatanKoneksi_ === 'function') {
+          beriPeringatanKoneksi_('Koneksi ke server sedang lambat. Ujian tetap berjalan; jangan tutup halaman.');
+        }
+      }
     }
   } finally {
     UJIAN.heartbeatBusy = false;
@@ -2048,20 +2072,22 @@ function flushJawaban_() {
     } catch (error) {
       setSaveStatus('error');
       UJIAN.simpanGagal = Number(UJIAN.simpanGagal || 0) + 1;
-      if (UJIAN.simpanGagal < 3) {
-        /* Jaringan sesaat: simpan status gagal, tetapi jangan langsung
-           mem dettagkan ujian. Jawaban masih ada di dirtyAnswers dan dicoba
-           lagi otomatis. */
-        var jedaUlang = 1500 * UJIAN.simpanGagal;
-        console.warn('Simpan jawaban gagal, mencoba ulang:', error && error.message);
-        if (UJIAN.flushRetryId) clearTimeout(UJIAN.flushRetryId);
-        UJIAN.flushRetryId = setTimeout(function() {
-          UJIAN.flushRetryId = null;
-          if (UJIAN.aktif && !UJIAN.jeda) flushJawaban_();
-        }, jedaUlang);
-      } else {
-        pauseForRecovery('Koneksi atau server bermasalah saat menyimpan jawaban. ' +
-          'Jawaban yang belum terkirim masih tersimpan di tampilan ini dan akan dikirim ulang setelah Lanjutkan.');
+      /* LANGKAH 83: jangan pernah mem dettagkan ujian karena autosave lambat.
+         Jawaban tetap berada di dirtyAnswers. Coba terus dengan jeda
+         bertahap 1,5 -> 3 -> 6 -> 12 -> 15 detik. Hanya event offline yang
+         menampilkan layar JEDA; saat Lanjutkan, antrean dinyalakan ulang. */
+      var jedaUlang = Math.min(15000,
+        1500 * Math.pow(2, Math.min(4, UJIAN.simpanGagal - 1)));
+      console.warn('Simpan jawaban gagal, mencoba ulang:', error && error.message);
+      if (UJIAN.flushRetryId) clearTimeout(UJIAN.flushRetryId);
+      UJIAN.flushRetryId = setTimeout(function() {
+        UJIAN.flushRetryId = null;
+        if (UJIAN.aktif && !UJIAN.jeda) flushJawaban_();
+      }, jedaUlang);
+      if (UJIAN.simpanGagal === 1) {
+        if (typeof beriPeringatanKoneksi_ === 'function') {
+          beriPeringatanKoneksi_('Penyimpanan jawaban tertunda. Jawaban tetap di halaman ini dan akan dikirim otomatis.');
+        }
       }
       throw error;
     } finally {
@@ -2232,7 +2258,7 @@ function setSaveStatus(status) {
     element.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i> Menyimpan jawaban...';
   } else if (status === 'error') {
     element.classList.add('error');
-    element.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Penyimpanan tertunda. Periksa koneksi.';
+    element.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Belum tersimpan — mencoba lagi otomatis';
   } else {
     element.innerHTML = '<i class="fa-solid fa-cloud-arrow-up"></i> Jawaban tersimpan otomatis';
   }
@@ -2312,7 +2338,14 @@ async function prosesSelesai(otomatis) {
     tampilkanHasil(result);
   } catch (error) {
     UJIAN.selesaiDiproses = false;
-    pauseForRecovery('Penyelesaian ujian tertunda karena koneksi. Timer disimpan dan dapat dilanjutkan setelah koneksi stabil.');
+    /* LANGKAH 83: kegagalan server saat tombol Selesai tidak memunculkan
+       modal JEDA. Peserta dapat menekan Selesai lagi; jawaban tetap ada. */
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      pauseForRecovery('Koneksi internet terputus. Tampilan dijeda; waktu resmi tetap berjalan.');
+    } else {
+      setSaveStatus('error');
+      tampilkanToastPeserta_('Penyelesaian ujian tertunda karena server lambat. Jawaban tetap di halaman ini; tekan Selesai lagi.', true);
+    }
   } finally {
     toggleLoading(false);
   }

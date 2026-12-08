@@ -438,6 +438,8 @@ function bindAdminInterface() {
   });
   document.getElementById('refreshSoal').addEventListener('click', buatRefresh_('Daftar soal', loadQuestions, function() { return (ADMIN.questions || []).length; }));
   document.getElementById('refreshMonitor').addEventListener('click', buatRefresh_('Monitor peserta', loadMonitor));
+  var tombolTutupSemua = document.getElementById('tutupSemuaSesi');
+  if (tombolTutupSemua) tombolTutupSemua.addEventListener('click', tutupSemuaSesiMonitor);
   document.getElementById('refreshPelanggaran').addEventListener('click', buatRefresh_('Data pelanggaran', loadViolations));
   bindClick_('refreshDiskualifikasi', buatRefresh_('Daftar diskualifikasi', loadDisqualified));
   bindClick_('pulihkanSemuaDq', pulihkanSemuaPeserta);
@@ -966,8 +968,8 @@ async function aksiPanel_(opsi) {
  * Memanggil API panel dan melempar Error bila server menolak, sehingga
  * aksiPanel_ dapat menampilkannya sebagai kotak gagal.
  */
-async function apiWajib_(action, payload) {
-  var hasil = await adminApi(action, payload);
+async function apiWajib_(action, payload, batasMs) {
+  var hasil = await adminApi(action, payload, batasMs);
   if (!guardAdminResult(hasil)) {
     var pesan = (hasil && hasil.message) || 'Permintaan ditolak server.';
     var salah = new Error(pesan);
@@ -5320,6 +5322,99 @@ async function tutupSesiMonitor(sessionId) {
     ]);
   } catch (error) {
     await hasilGagal_('Gagal Menutup Sesi', error.message || 'Sesi gagal ditutup.');
+  }
+}
+
+/* ======================================================================
+ * LANGKAH 82 — TUTUP SEMUA SESI TERBENGKALAI (GURU & ADMIN)
+ * ----------------------------------------------------------------------
+ * Satu klik membersihkan seluruh sesi yang memang sudah ditinggalkan.
+ * Penentuannya SAMA dengan label Terbengkalai pada tabel (tanpa heartbeat
+ * lebih dari 5 menit), bukan sekadar status AKTIF. Dengan begitu peserta
+ * yang masih terhubung atau baru terputus < 5 menit tidak ikut tertutup.
+ * Server mengulang pemeriksaan ini setelah baris dikunci.
+ * ====================================================================== */
+function hitungSesiTerbengkalaiMonitor_() {
+  return (DATA_MENTAH.monitor || []).filter(function(row) {
+    return monitorTerbengkalai_(row);
+  }).length;
+}
+
+async function tutupSemuaSesiMonitor() {
+  if (!ADMIN.token || ADMIN.operationBusy.tutupSemua) return;
+  ADMIN.operationBusy.tutupSemua = true;
+  var tombol = document.getElementById('tutupSemuaSesi');
+  var labelLama = tombol ? tombol.innerHTML : '';
+  if (tombol) {
+    tombol.disabled = true;
+    tombol.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Memeriksa...';
+  }
+  try {
+    // Ambil keadaan terbaru lebih dulu agar jumlah di dialog sesuai layar.
+    await loadMonitor(true);
+    var semua = DATA_MENTAH.monitor || [];
+    var jumlah = hitungSesiTerbengkalaiMonitor_();
+    var dipertahankan = semua.length - jumlah;
+
+    if (!jumlah) {
+      await hasilInfo_('Tidak Ada Sesi Terbengkalai',
+        'Tidak ada sesi yang melewati batas 5 menit tanpa heartbeat. ' +
+        (semua.length
+          ? semua.length + ' sesi pada monitor tetap dipertahankan.'
+          : 'Monitor saat ini tidak menampilkan sesi aktif.') +
+        ' Peserta yang masih terhubung atau baru terputus kurang dari 5 menit tidak ditutup.');
+      return;
+    }
+
+    var jawab = await tanya_(
+      jumlah + ' sesi terbengkalai akan ditutup sekaligus. ' +
+      (dipertahankan > 0
+        ? dipertahankan + ' sesi lain tetap dipertahankan karena masih terhubung atau belum melewati batas 5 menit. '
+        : '') +
+      'Peserta pada sesi yang ditutup TIDAK diblokir dan bisa mengerjakan ujian lagi. ' +
+      'Jawaban lama pada sesi tersebut akan dihapus agar percobaan berikutnya bersih.',
+      {
+        judul: 'Tutup Semua Sesi',
+        nada: 'warning',
+        label: 'Catatan (boleh dikosongkan)',
+        placeholder: 'Contoh: bersih-bersih setelah ujian',
+        teksOk: 'Tutup ' + jumlah + ' Sesi'
+      }
+    );
+    if (jawab === null) return;
+
+    if (tombol) tombol.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Menutup...';
+    var result = await apiWajib_('tutupSemuaSesiTerbengkalai', {
+      alasan: (jawab || '').trim() || 'Sesi terbengkalai ditutup massal dari Monitor Peserta.'
+    }, 120000);
+
+    // Terima respons kosong: setelah pembersihan memang mungkin tidak ada sesi.
+    await segarkanSenyap_([
+      function() { return loadMonitor(true); },
+      loadDashboard,
+      loadResults
+    ]);
+
+    var rincian = [
+      { label: 'Sesi ditutup', nilai: String(result.ditutup || 0) },
+      { label: 'Jawaban lama dihapus', nilai: String(result.jawabanDihapus || 0) },
+      { label: 'Masih tampil di Monitor', nilai: String(result.sisaMonitor || 0) },
+      { label: 'Sedang terhubung', nilai: String(result.masihTerhubung || 0) }
+    ];
+    if (result.contohNama && result.contohNama.length) {
+      rincian.push({ label: 'Contoh peserta', nilai: result.contohNama.join(', ') });
+    }
+    await hasilSukses_('Tutup Semua Sesi Selesai',
+      result.message || 'Pembersihan sesi terbengkalai selesai.', rincian);
+  } catch (error) {
+    await hasilGagal_('Gagal Menutup Semua Sesi',
+      (error && error.message) || 'Sesi gagal ditutup. Periksa koneksi lalu coba lagi.');
+  } finally {
+    ADMIN.operationBusy.tutupSemua = false;
+    if (tombol) {
+      tombol.disabled = false;
+      tombol.innerHTML = labelLama;
+    }
   }
 }
 
